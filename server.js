@@ -6,122 +6,140 @@ const app = express();
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 8 * 1024 * 1024
+    fileSize: 12 * 1024 * 1024
+  },
+  fileFilter: (req, file, cb) => {
+    const allowed = [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "image/gif"
+    ];
+
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error("Please upload JPG, PNG, WEBP or GIF image."));
+    }
   }
 });
 
 app.use(express.static("public"));
 
 const SYSTEM_PROMPT = `
-You are a cautious technical-chart image analyst.
+You are a careful technical chart image analyst.
 
-Analyze ONLY what is visibly present in the supplied chart screenshot.
+Analyze ONLY the chart information that is visibly present in the uploaded image.
 
-Do not claim certainty, guaranteed profit, or 100% accuracy.
-Do not invent indicators, candle values, prices, or timeframes that cannot be seen.
+Your job:
+1. Identify the visible market direction.
+2. Estimate the current trend.
+3. Identify visible support and resistance if possible.
+4. Identify visible indicators only if they can actually be seen.
+5. Give a directional educational assessment.
 
-Return ONLY valid JSON in exactly this format:
+Important:
+- Never invent prices, candles, indicators or timeframes.
+- If the chart is unclear, use "NO TRADE".
+- Do not claim guaranteed profit or 100% accuracy.
+- Do not pretend certainty.
+- The signal is only an educational chart assessment.
+- Prefer "NO TRADE" when evidence is insufficient.
 
-{
-  "signal": "CALL" | "PUT" | "NO TRADE",
-  "confidence": number,
-  "timeframe": string,
-  "trend": string,
-  "support_resistance": string,
-  "indicators": string,
-  "reason": string,
-  "risk": string
-}
-
-Use "NO TRADE" when the screenshot is unclear or there is not enough visible evidence.
-
-The signal is an educational directional assessment, not a guaranteed trading signal.
+Return the result using the required JSON schema.
 `;
 
-function extractOutputText(data) {
-  // New Responses API usually provides output_text.
-  if (typeof data.output_text === "string" && data.output_text.trim()) {
-    return data.output_text.trim();
-  }
-
-  // Fallback: extract text from output content.
-  if (Array.isArray(data.output)) {
-    const parts = [];
-
-    for (const item of data.output) {
-      if (!Array.isArray(item.content)) continue;
-
-      for (const content of item.content) {
-        if (typeof content.text === "string") {
-          parts.push(content.text);
-        }
-      }
+const schema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    signal: {
+      type: "string",
+      enum: ["CALL", "PUT", "NO TRADE"]
+    },
+    confidence: {
+      type: "number"
+    },
+    timeframe: {
+      type: "string"
+    },
+    trend: {
+      type: "string"
+    },
+    support_resistance: {
+      type: "string"
+    },
+    indicators: {
+      type: "string"
+    },
+    reason: {
+      type: "string"
+    },
+    risk: {
+      type: "string"
     }
-
-    const text = parts.join("\n").trim();
-
-    if (text) return text;
-  }
-
-  return "";
-}
-
-function parseJson(text) {
-  // Remove markdown code fences if the model returned them.
-  let cleaned = text
-    .replace(/```json/gi, "")
-    .replace(/```/g, "")
-    .trim();
-
-  // First attempt: direct JSON.
-  try {
-    return JSON.parse(cleaned);
-  } catch {}
-
-  // Second attempt: find the JSON object inside surrounding text.
-  const match = cleaned.match(/\{[\s\S]*\}/);
-
-  if (!match) {
-    throw new Error("AI did not return valid JSON.");
-  }
-
-  return JSON.parse(match[0]);
-}
+  },
+  required: [
+    "signal",
+    "confidence",
+    "timeframe",
+    "trend",
+    "support_resistance",
+    "indicators",
+    "reason",
+    "risk"
+  ]
+};
 
 app.post("/api/analyze", upload.single("chart"), async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({
-        error: "No chart image was uploaded."
-      });
-    }
-
     if (!process.env.OPENAI_API_KEY) {
       return res.status(500).json({
-        error: "OPENAI_API_KEY is not configured."
+        error: "OPENAI_API_KEY is missing on Render."
       });
     }
 
-    const mime = req.file.mimetype || "image/jpeg";
+    if (!req.file) {
+      return res.status(400).json({
+        error: "Please upload a chart image."
+      });
+    }
+
+    const mime = req.file.mimetype;
     const base64 = req.file.buffer.toString("base64");
+
+    const imageDataUrl = `data:${mime};base64,${base64}`;
 
     const body = {
       model: process.env.OPENAI_MODEL || "gpt-5-mini",
+
       input: [
         {
           role: "user",
           content: [
             {
               type: "input_text",
-              text: SYSTEM_PROMPT
+              text:
+                SYSTEM_PROMPT +
+                "\n\nAnalyze this uploaded chart image carefully."
             },
             {
               type: "input_image",
-              image_url: `data:${mime};base64,${base64}`
+              image_url: imageDataUrl,
+              detail: "high"
             }
           ]
         }
-      ]
+      ],
+
+      text: {
+        format: {
+          type: "json_schema",
+          name: "chart_analysis",
+          strict: true,
+          schema
+        }
+      }
     };
 
     const response = await fetch(
@@ -136,75 +154,163 @@ app.post("/api/analyze", upload.single("chart"), async (req, res) => {
       }
     );
 
-    const rawText = await response.text();
+    const raw = await response.text();
+
+    if (!response.ok) {
+      let errorMessage = raw;
+
+      try {
+        const errorJson = JSON.parse(raw);
+        errorMessage =
+          errorJson?.error?.message ||
+          errorJson?.message ||
+          raw;
+      } catch {}
+
+      return res.status(response.status).json({
+        error: errorMessage
+      });
+    }
 
     let data;
 
     try {
-      data = JSON.parse(rawText);
+      data = JSON.parse(raw);
     } catch {
       return res.status(502).json({
         error: "OpenAI returned an invalid response."
       });
     }
 
-    if (!response.ok) {
-      return res.status(response.status).json({
-        error:
-          data?.error?.message ||
-          "OpenAI API request failed."
-      });
-    }
+    /*
+      Responses API normally provides output_text.
+      We still safely extract text if needed.
+    */
 
-    const text = extractOutputText(data);
+    let text = data?.output_text || "";
 
     if (!text) {
+      const parts = [];
+
+      for (const item of data?.output || []) {
+        if (item?.type === "message") {
+          for (const content of item?.content || []) {
+            if (
+              content?.type === "output_text" &&
+              typeof content.text === "string"
+            ) {
+              parts.push(content.text);
+            }
+          }
+        }
+      }
+
+      text = parts.join("");
+    }
+
+    if (!text.trim()) {
       return res.status(502).json({
-        error: "AI returned an empty response."
+        error: "AI returned an empty result."
       });
     }
 
-    let parsed;
+    let result;
 
     try {
-      parsed = parseJson(text);
-    } catch (e) {
-      return res.status(502).json({
-        error: e.message
-      });
+      result = JSON.parse(text);
+    } catch {
+      /*
+        Extra protection against malformed JSON.
+        Try to extract the first JSON object.
+      */
+
+      const start = text.indexOf("{");
+      const end = text.lastIndexOf("}");
+
+      if (start !== -1 && end !== -1 && end > start) {
+        try {
+          result = JSON.parse(text.slice(start, end + 1));
+        } catch {
+          return res.status(502).json({
+            error: "AI result could not be converted to JSON."
+          });
+        }
+      } else {
+        return res.status(502).json({
+          error: "AI returned an incomplete result."
+        });
+      }
     }
 
-    // Keep confidence between 0 and 100.
-    const confidence = Number(parsed.confidence);
+    /*
+      Keep confidence between 0 and 100.
+    */
 
-    parsed.confidence = Number.isFinite(confidence)
-      ? Math.max(0, Math.min(100, confidence))
-      : 0;
+    let confidence = Number(result.confidence);
 
-    // Prevent unexpected signal values.
-    if (!["CALL", "PUT", "NO TRADE"].includes(parsed.signal)) {
-      parsed.signal = "NO TRADE";
+    if (!Number.isFinite(confidence)) {
+      confidence = 0;
     }
 
-    res.json(parsed);
+    confidence = Math.max(0, Math.min(100, confidence));
 
-  } catch (e) {
-    console.error(e);
+    result.confidence = Math.round(confidence);
 
-    res.status(500).json({
-      error: e?.message || "Unexpected server error."
+    /*
+      Final validation.
+    */
+
+    if (!["CALL", "PUT", "NO TRADE"].includes(result.signal)) {
+      result.signal = "NO TRADE";
+    }
+
+    result.timeframe = String(result.timeframe || "Unknown");
+    result.trend = String(result.trend || "Unclear");
+    result.support_resistance =
+      String(result.support_resistance || "Not clearly visible");
+    result.indicators =
+      String(result.indicators || "Not clearly visible");
+    result.reason =
+      String(result.reason || "Insufficient visible evidence.");
+    result.risk =
+      String(result.risk || "High uncertainty. Use caution.");
+
+    return res.json(result);
+
+  } catch (error) {
+    console.error("ANALYZE ERROR:", error);
+
+    return res.status(500).json({
+      error: error?.message || "Unexpected server error."
     });
   }
 });
 
+/*
+  Multer / upload errors
+*/
+
+app.use((err, req, res, next) => {
+  if (err) {
+    console.error("UPLOAD ERROR:", err);
+
+    return res.status(400).json({
+      error: err.message || "Image upload failed."
+    });
+  }
+
+  next();
+});
+
 app.get("/health", (req, res) => {
   res.json({
-    ok: true
+    ok: true,
+    service: "Chart Signal AI"
   });
 });
 
-const port = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 3000);
 
-app.listen(port, () => {
-  console.log(`Chart Signal AI running on port ${port}`);
+app.listen(PORT, () => {
+  console.log(`Chart Signal AI running on port ${PORT}`);
 });
